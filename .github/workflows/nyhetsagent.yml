@@ -1,6 +1,8 @@
 name: Nyhetsagent
 
 on:
+  schedule:
+    - cron: '0 7 * * 5'
   workflow_dispatch:
     inputs:
       mode:
@@ -52,13 +54,13 @@ jobs:
           SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
           SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
           ENABLED_FEEDS: ${{ secrets.ENABLED_FEEDS }}
-        run: node agent.js ${{ github.event.inputs.mode }}
+        run: node agent.js ${{ github.event.inputs.mode || 'weekly' }}
 
       - name: Save state to repo
         if: always()
         run: |
           TODAY=$(date -u +%Y-%m-%d)
-          MODE="${{ github.event.inputs.mode }}"
+          MODE="${{ github.event.inputs.mode || 'weekly' }}"
           mkdir -p data
           [ -f /tmp/nyhetsagent_sent.json ] && cp /tmp/nyhetsagent_sent.json data/sent.json
           [ "$MODE" = "morning" ] && echo "$TODAY" > data/morning_sent.txt
