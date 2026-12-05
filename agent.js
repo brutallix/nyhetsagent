@@ -427,8 +427,17 @@ async function sendEmail(to, subject, bodyText, htmlBody) {
     }, res => {
       const c = []; res.on('data', d => c.push(d));
       res.on('end', () => {
-        if (res.statusCode >= 200 && res.statusCode < 300) resolve();
-        else reject(new Error(`Brevo feilet: HTTP ${res.statusCode} – ${Buffer.concat(c).toString()}`));
+        const responseBody = Buffer.concat(c).toString();
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          let messageId = '';
+          try {
+            messageId = JSON.parse(responseBody).messageId || '';
+          } catch (e) {
+            console.warn('Brevo godtok e-posten, men meldings-ID kunne ikke leses fra svaret');
+          }
+          console.log(`Brevo godtok e-posten${messageId ? ` (messageId: ${messageId})` : ''}`);
+          resolve();
+        } else reject(new Error(`Brevo feilet: HTTP ${res.statusCode} – ${responseBody}`));
       });
     });
     req.on('error', reject); req.write(payload); req.end();
@@ -551,6 +560,7 @@ async function runWeekly() {
   console.log('Modus: ukentlig');
   if (!EMAIL_TO) throw new Error('EMAIL_TO mangler');
   const [{ items: film }, { items: musikk }] = await Promise.all([fetchFeeds('film'), fetchFeeds('musikk')]);
+  console.log(`Ukentlige artikler: ${film.length} film/trailere, ${musikk.length} musikk`);
   let spotifyList = null;
   if (SPOTIFY_ID && SPOTIFY_SC) {
     try {
