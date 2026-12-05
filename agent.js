@@ -347,10 +347,10 @@ function cleanLink(link) {
 
 // Hent artikkelbilde fra media:content, media:thumbnail, enclosure eller <img>
 function extractImage(block) {
-  const m = block.match(/<media:content[^>]+url=["']([^"']+)["']/i)
-         || block.match(/<media:thumbnail[^>]+url=["']([^"']+)["']/i)
+  const m = block.match(/<(?:media:)?thumbnail[^>]+url=["']([^"']+)["']/i)
          || block.match(/<enclosure[^>]+url=["']([^"']+)["'][^>]*type=["']image\//i)
          || block.match(/<enclosure[^>]+type=["']image\/[^"']*["'][^>]*url=["']([^"']+)["']/i)
+         || block.match(/<media:content\b(?![^>]*(?:type=["']video\/|medium=["']video["']))[^>]+url=["']([^"']+)["']/i)
          || block.match(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/i);
   return m ? decode(m[1]) : '';
 }
@@ -410,6 +410,38 @@ async function fetchFeeds(cat) {
   }));
 
   return { items: cat === 'trailere' ? results : dedupItems(results), errors };
+}
+
+function pageMeta(html, name) {
+  for (const tag of html.match(/<meta\b[^>]*>/gi) || []) {
+    const key = tag.match(/\b(?:property|name)=["']([^"']+)["']/i);
+    const value = tag.match(/\bcontent=["']([^"']*)["']/i);
+    if (key && value && key[1].toLowerCase() === name) return decode(value[1]).trim();
+  }
+  return '';
+}
+
+async function enrichTrailer(item) {
+  const result = { ...item };
+  if (result.source === 'TrailerAddict') result.description = '';
+  if ((result.source === 'TrailerAddict' || !result.image || !result.description) && result.link) {
+    try {
+      const url = new URL(result.link);
+      if (url.protocol === 'https:' && ['traileraddict.com', 'www.traileraddict.com', 'moviefone.com', 'www.moviefone.com'].includes(url.hostname)) {
+        const html = await fetchUrl(url.toString());
+        const description = html.match(/<p\b[^>]*class=["'][^"']*\bwatch-description\b[^"']*["'][^>]*>([\s\S]*?)<\/p>/i);
+        if (description) result.description = decode(description[1].replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+        else if (result.source !== 'TrailerAddict' && !result.description) result.description = pageMeta(html, 'og:description');
+        if (!result.image) result.image = pageMeta(html, 'og:image');
+      }
+    } catch (e) {
+      console.error(`  ✗ Trailerinfo for ${result.title}: ${e.message}`);
+    }
+  }
+  if (!result.image || !result.description) {
+    console.warn(`  Mangler ${!result.image ? 'bilde' : ''}${!result.image && !result.description ? ' og ' : ''}${!result.description ? 'beskrivelse' : ''}: ${result.title}`);
+  }
+  return result;
 }
 
 function parseMetalHammerReviews(html) {
@@ -473,6 +505,15 @@ function itemHtml(i, opts = {}) {
     ? `<div style="color:#444;font-size:13px;line-height:1.4;margin-top:4px;">${esc(i.description.slice(0,150))}</div>`
     : '';
   return `<table width="100%" cellpadding="0" cellspacing="0" role="presentation" style="margin:0 0 14px 0;"><tr>${img}<td valign="top" style="font-family:Arial,sans-serif;font-size:14px;line-height:1.4;">${src}${title}${desc}</td></tr></table>`;
+}
+
+function trailerHtml(i) {
+  const image = i.image
+    ? `<a href="${esc(i.link || '#')}"><img src="${esc(i.image)}" alt="" width="240" style="width:240px;max-width:100%;height:auto;display:block;margin:8px 0;"></a>`
+    : '<div style="color:#888;margin:8px 0;">Bilde ikke tilgjengelig.</div>';
+  const description = i.description || 'Beskrivelse ikke tilgjengelig.';
+  const title = i.link ? `<a href="${esc(i.link)}" style="color:#0b57d0;font-weight:bold;">${esc(i.title)}</a>` : `<strong>${esc(i.title)}</strong>`;
+  return `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.4;margin:0 0 20px;"><span style="color:#888;font-size:12px;">[${esc(i.source)}]</span> ${title}${image}<div>${esc(description)}</div></div>`;
 }
 
 function sectionHtml(heading) {
@@ -650,7 +691,7 @@ async function runWeekly() {
   for (let n = 0; trailerGroups.some(group => n < group.length); n++) {
     for (const group of trailerGroups) if (group[n]) trailerItems.push(group[n]);
   }
-  const trailere = dedupTrailers(trailerItems).slice(0, 15);
+  const trailere = await Promise.all(dedupTrailers(trailerItems).slice(0, 15).map(enrichTrailer));
   console.log(`Ukentlige artikler: ${film.length} film, ${trailere.length} trailere, ${musikk.length} musikk`);
   albumReviews.forEach(group => console.log(`${group.source}: ${group.items.length} albumanmeldelser (${group.errors.length} feil)`));
   let spotifyList = null;
@@ -676,7 +717,7 @@ async function runWeekly() {
   const parts = [`Ukentlig oppsummering – ${now}\n`];
   if (film.length)   parts.push('═══ FILM & SERIER ═══\n' + film.slice(0,15).map(i => `• [${i.source}] ${i.title}${i.link ? '\n  ' + i.link : ''}`).join('\n\n'));
   parts.push('\n\n═══ TRAILERE ═══\n' + (trailere.length
-    ? trailere.map(i => `• [${i.source}] ${i.title}${i.link ? '\n  ' + i.link : ''}`).join('\n\n')
+    ? trailere.map(i => `• [${i.source}] ${i.title}${i.link ? '\n  ' + i.link : ''}\n  ${i.description || 'Beskrivelse ikke tilgjengelig.'}${i.image ? '\n  Bilde: ' + i.image : '\n  Bilde ikke tilgjengelig.'}`).join('\n\n')
     : 'Ingen trailere funnet.'));
   if (trailerFeed.errors.length) parts.push('\nKunne ikke hente: ' + trailerFeed.errors.join('; '));
   if (musikk.length) parts.push('\n\n═══ MUSIKK ═══\n' + musikk.slice(0,15).map(i => `• [${i.source}] ${i.title}${i.link ? '\n  ' + i.link : ''}`).join('\n\n'));
@@ -692,7 +733,7 @@ async function runWeekly() {
   let weeklyHtml = `<h2 style="font-family:Arial,sans-serif;font-size:18px;margin:0 0 12px;">Ukentlig oppsummering – ${esc(now)}</h2>`;
   if (film.length)   weeklyHtml += sectionHtml('FILM & SERIER') + film.slice(0,15).map(i => itemHtml(i)).join('');
   weeklyHtml += sectionHtml('TRAILERE') + (trailere.length
-    ? trailere.map(i => itemHtml(i)).join('')
+    ? trailere.map(trailerHtml).join('')
     : '<p>Ingen trailere funnet.</p>');
   if (trailerFeed.errors.length) weeklyHtml += `<p>${esc('Kunne ikke hente: ' + trailerFeed.errors.join('; '))}</p>`;
   if (musikk.length) weeklyHtml += sectionHtml('MUSIKK') + musikk.slice(0,15).map(i => itemHtml(i)).join('');
