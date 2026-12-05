@@ -69,12 +69,14 @@ const FEEDS = [
   { name:'Slash Film',      url:'https://www.slashfilm.com/feed/',                                                 cat:'film'    },
   { name:'Film Inquiry',    url:'https://filminquiry.com/feed/',                                                   cat:'film'    },
   { name:'Movieweb',        url:'https://movieweb.com/feed/',                                                      cat:'film'    },
-  { name:'Reddit Trailers', url:'https://www.reddit.com/r/trailers/.rss',                                           cat:'film'    },
-  { name:'Moviefone Trailers', url:'https://www.moviefone.com/feeds/trailers.rss',                                  cat:'film'    },
+  { name:'Reddit Trailers', url:'https://www.reddit.com/r/trailers/.rss',                                           cat:'trailere'},
+  { name:'Moviefone Trailers', url:'https://www.moviefone.com/feeds/trailers.rss',                                  cat:'trailere'},
+  { name:'TrailerAddict',   url:'https://www.traileraddict.com/rss',                                                cat:'trailere'},
   { name:'Pitchfork',       url:'https://pitchfork.com/feed/rss',                                                  cat:'musikk'  },
   { name:'Consequence',     url:'https://consequenceofsound.net/feed/',                                            cat:'musikk'  },
   { name:'Metal Injection', url:'https://metalinjection.net/feed',                                                 cat:'musikk'  },
   { name:'PopMatters',      url:'https://www.popmatters.com/feed/',                                                cat:'musikk'  },
+  { name:'Kerrang!',        url:'https://news.google.com/rss/search?q=site:kerrang.com+%22album+review%22+when:14d&hl=en-US&gl=US&ceid=US:en', cat:'album' },
 ];
 
 const ROUTES = [
@@ -219,6 +221,35 @@ function dedupItems(items) {
   });
 }
 
+function dedupTrailers(items) {
+  const links = new Set(), titles = new Set();
+  return items.filter(item => {
+    let link = item.link || '';
+    if (link) {
+      try {
+        const url = new URL(link);
+        url.hash = '';
+        for (const key of [...url.searchParams.keys()]) {
+          if (/^utm_/i.test(key) || /^(fbclid|gclid)$/i.test(key)) url.searchParams.delete(key);
+        }
+        url.searchParams.sort();
+        link = url.toString();
+      } catch (e) {
+        console.warn(`Ugyldig trailerlenke fra ${item.source}: ${e.message}`);
+      }
+    }
+    let title = normalizeTitle(item.title)
+      .replace(/\b(?:official|movie|film|video|hd|4k)\b/g, ' ')
+      .replace(/[|()[\]#'’"]/g, ' ')
+      .replace(/\s+/g, ' ').trim();
+    if (!title.replace(/\b(?:trailer|teaser|\d+)\b/g, '').trim()) title = '';
+    if ((link && links.has(link)) || (title && titles.has(title))) return false;
+    if (link) links.add(link);
+    if (title) titles.add(title);
+    return true;
+  });
+}
+
 // ── HTTP ──────────────────────────────────────────────────────────────────────
 
 function fetchUrl(url) {
@@ -239,7 +270,12 @@ function fetchUrl(url) {
       }
       if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode}`));
       const c = []; res.on('data', d => c.push(d));
-      res.on('end', () => resolve(Buffer.concat(c).toString('utf-8')));
+      res.on('end', () => {
+        const data = Buffer.concat(c);
+        const declaration = data.subarray(0, 256).toString('ascii');
+        const encoding = /<\?xml[^>]*encoding=["']iso-8859-1["']/i.test(declaration) ? 'latin1' : 'utf-8';
+        resolve(data.toString(encoding));
+      });
     });
     req.on('error', reject);
     req.on('timeout', () => { req.destroy(); reject(new Error('Timeout')); });
@@ -357,7 +393,11 @@ async function fetchFeeds(cat) {
   const active = FEEDS.filter(f => f.cat === cat && (cat !== 'nyheter' || ENABLED_FEEDS.includes(f.name)));
   const results = [], errors = [];
   await Promise.all(active.map(async feed => {
-    try { results.push(...parseRSS(await fetchUrl(feed.url), feed.name)); }
+    try {
+      const body = await fetchUrl(feed.url);
+      if (cat === 'trailere' && !/<(?:rss|feed)\b/i.test(body)) throw new Error('Ugyldig RSS- eller Atom-feed');
+      results.push(...parseRSS(body, feed.name));
+    }
     catch (e) { errors.push(`${feed.name}: ${e.message}`); console.error(`  ✗ ${feed.name}: ${e.message}`); }
   }));
   applyRoutes(results);
@@ -369,7 +409,49 @@ async function fetchFeeds(cat) {
     }
   }));
 
-  return { items: dedupItems(results), errors };
+  return { items: cat === 'trailere' ? results : dedupItems(results), errors };
+}
+
+function parseMetalHammerReviews(html) {
+  const cards = [...html.matchAll(/<a\s+href="([^"]+)"\s+class="article-link"[^>]*>([\s\S]*?)<\/article>\s*<\/a>\s*<a\s+class="category-link[^"]*"[^>]*>([\s\S]*?)<\/a>/gi)];
+  if (!cards.length) throw new Error('Fant ingen gjenkjennelige anmeldelseskort');
+  return cards.flatMap(([, link, card, category]) => {
+    if (decode(category.replace(/<[^>]*>/g, '').trim()) !== 'Albums') return [];
+    const title = card.match(/<div class="article-name">([\s\S]*?)<\/div>/i);
+    const date = card.match(/<time\s+datetime="([^"]+)"/i);
+    const description = card.match(/<p class="synopsis">([\s\S]*?)<\/p>/i);
+    if (!title || !date) return [];
+    return [{
+      source: 'Metal Hammer',
+      title: decode(title[1].replace(/<[^>]*>/g, '').trim()),
+      description: description ? decode(description[1].replace(/<[^>]*>/g, '').trim()) : '',
+      link: decode(link),
+      pubDate: date[1],
+      image: extractImage(card),
+      routes: [],
+    }];
+  });
+}
+
+async function fetchAlbumReviews() {
+  const [kerrang, metalHammer] = await Promise.all([
+    fetchFeeds('album'),
+    fetchUrl('https://www.loudersound.com/metal-hammer/reviews')
+      .then(html => ({ items: parseMetalHammerReviews(html), errors: [] }))
+      .catch(e => {
+        console.error(`  ✗ Metal Hammer: ${e.message}`);
+        return { items: [], errors: [`Metal Hammer: ${e.message}`] };
+      }),
+  ]);
+  const cut = Date.now() - 14 * 24 * 60 * 60 * 1000;
+  const recent = items => items.filter(i => {
+    const time = new Date(i.pubDate).getTime();
+    return Number.isFinite(time) && time >= cut && time <= Date.now();
+  });
+  return [
+    { source: 'Kerrang!', items: recent(kerrang.items.filter(i => /^album review\s*:/i.test(i.title))).slice(0, 6), errors: kerrang.errors },
+    { source: 'Metal Hammer', items: recent(metalHammer.items).slice(0, 6), errors: metalHammer.errors },
+  ];
 }
 
 // ── Brevo e-post ──────────────────────────────────────────────────────────────
@@ -559,8 +641,18 @@ async function runEvening() {
 async function runWeekly() {
   console.log('Modus: ukentlig');
   if (!EMAIL_TO) throw new Error('EMAIL_TO mangler');
-  const [{ items: film }, { items: musikk }] = await Promise.all([fetchFeeds('film'), fetchFeeds('musikk')]);
-  console.log(`Ukentlige artikler: ${film.length} film/trailere, ${musikk.length} musikk`);
+  const [{ items: film }, { items: musikk }, trailerFeed, albumReviews] = await Promise.all([
+    fetchFeeds('film'), fetchFeeds('musikk'), fetchFeeds('trailere'), fetchAlbumReviews(),
+  ]);
+  const trailerGroups = FEEDS.filter(f => f.cat === 'trailere')
+    .map(f => trailerFeed.items.filter(i => i.source === f.name && /\b(?:trailer|teaser)\b/i.test(i.title)));
+  const trailerItems = [];
+  for (let n = 0; trailerGroups.some(group => n < group.length); n++) {
+    for (const group of trailerGroups) if (group[n]) trailerItems.push(group[n]);
+  }
+  const trailere = dedupTrailers(trailerItems).slice(0, 15);
+  console.log(`Ukentlige artikler: ${film.length} film, ${trailere.length} trailere, ${musikk.length} musikk`);
+  albumReviews.forEach(group => console.log(`${group.source}: ${group.items.length} albumanmeldelser (${group.errors.length} feil)`));
   let spotifyList = null;
   if (SPOTIFY_ID && SPOTIFY_SC) {
     try {
@@ -583,12 +675,34 @@ async function runWeekly() {
   const now   = new Date().toLocaleString('nb-NO', { timeZone:'Europe/Oslo' });
   const parts = [`Ukentlig oppsummering – ${now}\n`];
   if (film.length)   parts.push('═══ FILM & SERIER ═══\n' + film.slice(0,15).map(i => `• [${i.source}] ${i.title}${i.link ? '\n  ' + i.link : ''}`).join('\n\n'));
+  parts.push('\n\n═══ TRAILERE ═══\n' + (trailere.length
+    ? trailere.map(i => `• [${i.source}] ${i.title}${i.link ? '\n  ' + i.link : ''}`).join('\n\n')
+    : 'Ingen trailere funnet.'));
+  if (trailerFeed.errors.length) parts.push('\nKunne ikke hente: ' + trailerFeed.errors.join('; '));
   if (musikk.length) parts.push('\n\n═══ MUSIKK ═══\n' + musikk.slice(0,15).map(i => `• [${i.source}] ${i.title}${i.link ? '\n  ' + i.link : ''}`).join('\n\n'));
+  parts.push('\n\n═══ NYE ALBUMANMELDELSER – SISTE 14 DAGER ═══');
+  for (const group of albumReviews) {
+    const empty = group.errors.length ? 'Kunne ikke hente anmeldelser.' : 'Ingen nye albumanmeldelser funnet.';
+    parts.push(`\n${group.source}\n` + (group.items.length
+      ? group.items.map(i => `• ${i.title}${i.link ? '\n  ' + i.link : ''}`).join('\n\n')
+      : empty));
+  }
   if (spotifyList)   parts.push('\n\n═══ SPOTIFY – TRENDENDE LÅTER ═══\n' + spotifyList);
   parts.push('\n\n─────\nNyhetsagent');
   let weeklyHtml = `<h2 style="font-family:Arial,sans-serif;font-size:18px;margin:0 0 12px;">Ukentlig oppsummering – ${esc(now)}</h2>`;
   if (film.length)   weeklyHtml += sectionHtml('FILM & SERIER') + film.slice(0,15).map(i => itemHtml(i)).join('');
+  weeklyHtml += sectionHtml('TRAILERE') + (trailere.length
+    ? trailere.map(i => itemHtml(i)).join('')
+    : '<p>Ingen trailere funnet.</p>');
+  if (trailerFeed.errors.length) weeklyHtml += `<p>${esc('Kunne ikke hente: ' + trailerFeed.errors.join('; '))}</p>`;
   if (musikk.length) weeklyHtml += sectionHtml('MUSIKK') + musikk.slice(0,15).map(i => itemHtml(i)).join('');
+  weeklyHtml += sectionHtml('NYE ALBUMANMELDELSER – SISTE 14 DAGER');
+  for (const group of albumReviews) {
+    const empty = group.errors.length ? 'Kunne ikke hente anmeldelser.' : 'Ingen nye albumanmeldelser funnet.';
+    weeklyHtml += sectionHtml(group.source) + (group.items.length
+      ? group.items.map(i => itemHtml(i, { showSource:false })).join('')
+      : `<p>${esc(empty)}</p>`);
+  }
   if (spotifyList)   weeklyHtml += sectionHtml('SPOTIFY – TRENDENDE LÅTER') + `<pre style="font-family:Arial,sans-serif;font-size:14px;white-space:pre-wrap;">${esc(spotifyList)}</pre>`;
   const dateStr = new Date().toLocaleDateString('nb-NO', { timeZone:'Europe/Oslo' });
   await sendEmail(EMAIL_TO, `Ukentlig oppsummering – ${dateStr}`, parts.join('\n'), wrapHtml(weeklyHtml));
